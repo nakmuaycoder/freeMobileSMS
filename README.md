@@ -1,7 +1,7 @@
 # 📱 FreeMobileSMS
 
 [![CI](https://github.com/nakmuaycoder/freeMobileSMS/actions/workflows/ci.yml/badge.svg)](https://github.com/nakmuaycoder/freeMobileSMS/actions/workflows/ci.yml)
-[![Python Version](https://img.shields.io/badge/python-3.8%2B-blue.svg)](https://www.python.org/)
+[![Python Version](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![uv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/uv/main/assets/badge/v0.json)](https://github.com/astral-sh/uv)
 
@@ -70,6 +70,41 @@ if success:
 else:
     print("Failed to send SMS.")
 ```
+
+### 🤖 MCP Server
+
+Run the built-in [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server over stdio with the `free-mobile-sms-mcp` command:
+
+```shell
+FREE_MOBILE_USER=YOUR_ID FREE_MOBILE_PASS=YOUR_PASS free-mobile-sms-mcp
+```
+
+Add it to your `mcp_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "free-mobile-sms": {
+      "command": "free-mobile-sms-mcp",
+      "env": {
+        "FREE_MOBILE_RECIPIENTS": "YOUR_ID:YOUR_PASS:fr,OTHER_ID:OTHER_PASS:th"
+      }
+    }
+  }
+}
+```
+
+Supported environment variables:
+
+- `FREE_MOBILE_RECIPIENTS`: JSON array `[{"user": "...", "pass": "...", "lang": "fr"}]` or comma-separated `USER:PASS:LANG` (`:LANG` defaults to `fr`).
+- `FREE_MOBILE_USER` / `FREE_MOBILE_PASS` (or `FREE_MOBILE_KEY`) + optional `SMS_LANG` (default `fr`): single-user fallback.
+- `SMS_DISABLED`: set to `true` to disable real HTTP sends globally (returns skipped status).
+
+Exposed tools:
+
+- `send_sms(message, recipient=None, dry_run=False)` — sends sanitized SMS (strips emojis/4-byte unicode, normalizes double newlines) to all recipients or filters by language code, index, or user ID.
+- `send_multilang_sms(messages_by_lang, dry_run=False)` — sends localized text to each recipient matching their language (falls back to `fr` or the first available language).
+- `list_recipients()` — returns recipient `index`, `lang`, and masked `user_id` only (never exposes passwords/keys).
 
 ---
 
