@@ -7,7 +7,7 @@ install:
 	.venv/bin/pre-commit install
 
 test:
-	uv run --extra dev pytest tests/
+	uv run --extra mcp --extra dev pytest tests/
 
 lint:
 	uv run --extra dev ruff check .

@@ -3,13 +3,15 @@ name = "freeMobileSMS"
 version = "0.1.0"
 description = "Python wrapper for Free mobile SMS API"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.8"
 dependencies = [
     "requests>=2.0.0",
-    "mcp>=1.2.0,<2",
 ]
 
 [project.optional-dependencies]
+mcp = [
+    "mcp>=1.2.0,<2; python_version >= '3.10'",
+]
 dev = [
     "pytest>=8.0.0",
     "pytest-cov>=4.0.0",
@@ -35,7 +37,7 @@ source = ["freeMobileSMS"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py38"
 
 [tool.ruff.lint]
 select = ["E", "F", "B", "I"]

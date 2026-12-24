@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -20,6 +21,9 @@ DEFAULT_TIMEOUT = 10
 RATE_LIMIT_DELAY_SECONDS = 0.5
 
 _TRUTHY_VALUES = {"1", "true", "yes", "on"}
+
+_last_sent_at: dict[str, float] = {}
+_rate_limit_lock = threading.Lock()
 
 mcp = FastMCP("freeMobileSMS")
 
@@ -46,6 +50,23 @@ def mask_user_id(user_id: str) -> str:
     if len(user_id) <= 4:
         return "*" * len(user_id)
     return ("*" * (len(user_id) - 4)) + user_id[-4:]
+
+
+def _wait_for_rate_limit(user: str) -> None:
+    """Enforce per-account rate limiting across consecutive and concurrent sends."""
+    with _rate_limit_lock:
+        prev_sent = _last_sent_at.get(user)
+        now = time.monotonic()
+        remaining = RATE_LIMIT_DELAY_SECONDS - (now - prev_sent) if prev_sent is not None else 0.0
+        _last_sent_at[user] = now + max(remaining, 0.0)
+    if remaining > 0:
+        time.sleep(remaining)
+
+
+def _record_sent_time(user: str) -> None:
+    """Record completion timestamp without moving a reserved future slot backwards."""
+    with _rate_limit_lock:
+        _last_sent_at[user] = max(_last_sent_at.get(user, 0.0), time.monotonic())
 
 
 def _normalize_lang(lang: str | None) -> str:
@@ -85,14 +106,30 @@ def _parse_recipients_json(raw: str) -> list[Recipient]:
     for idx, entry in enumerate(data):
         if not isinstance(entry, dict):
             raise ValueError(f"Recipient entry at index {idx} must be an object")
-        user = str(entry.get("user", "")).strip()
-        password = str(entry.get("pass", "")).strip()
-        if not user or not password:
-            raise ValueError(f"Recipient entry at index {idx} requires non-empty 'user' and 'pass'")
-        lang = _normalize_lang(entry.get("lang"))
+
+        raw_user = entry.get("user")
+        raw_pass = entry.get("pass")
+        if not isinstance(raw_user, str) or not raw_user.strip():
+            raise ValueError(f"Recipient entry at index {idx} requires non-empty string 'user'")
+        if not isinstance(raw_pass, str) or not raw_pass.strip():
+            raise ValueError(f"Recipient entry at index {idx} requires non-empty string 'pass'")
+
+        raw_lang = entry.get("lang")
+        if raw_lang is not None and not isinstance(raw_lang, str):
+            raise ValueError(f"Recipient entry at index {idx} field 'lang' must be a string")
+
         raw_name = entry.get("name")
-        name = _normalize_name(str(raw_name)) if raw_name is not None else None
-        recipients.append(Recipient(user=user, password=password, lang=lang, name=name))
+        if raw_name is not None and not isinstance(raw_name, str):
+            raise ValueError(f"Recipient entry at index {idx} field 'name' must be a string")
+
+        recipients.append(
+            Recipient(
+                user=raw_user.strip(),
+                password=raw_pass.strip(),
+                lang=_normalize_lang(raw_lang),
+                name=_normalize_name(raw_name),
+            )
+        )
     return recipients
 
 
@@ -163,7 +200,7 @@ def _select_recipients(
     if name_matches:
         return name_matches
 
-    if target.isdigit():
+    if target.isascii() and target.isdigit():
         idx = int(target)
         if 0 <= idx < len(recipients):
             return [(idx, recipients[idx])]
@@ -181,26 +218,33 @@ def _resolve_status(sent: int, failed: int) -> str:
 
 
 @mcp.tool()
-def list_recipients() -> list[dict[str, Any]]:
+def list_recipients() -> dict[str, Any]:
     """List configured SMS recipients with masked user IDs only (never exposes secrets).
 
-    On malformed recipient configuration, returns a single-element list containing
-    ``{"status": "error", "error": ...}``.
+    Returns ``{"status": "ok", "recipients": [...]}`` on success, or
+    ``{"status": "error", "error": ..., "recipients": []}`` on malformed configuration.
     """
     try:
         recipients = load_recipients()
     except (json.JSONDecodeError, ValueError) as exc:
-        return [{"status": "error", "error": f"Invalid recipient configuration: {exc}"}]
-
-    return [
-        {
-            "index": idx,
-            "name": recipient.name,
-            "lang": recipient.lang,
-            "user_id": mask_user_id(recipient.user),
+        return {
+            "status": "error",
+            "error": f"Invalid recipient configuration: {exc}",
+            "recipients": [],
         }
-        for idx, recipient in enumerate(recipients)
-    ]
+
+    return {
+        "status": "ok",
+        "recipients": [
+            {
+                "index": idx,
+                "name": recipient.name,
+                "lang": recipient.lang,
+                "user_id": mask_user_id(recipient.user),
+            }
+            for idx, recipient in enumerate(recipients)
+        ],
+    }
 
 
 @mcp.tool()
@@ -293,16 +337,11 @@ def send_sms(
 
     timeout = _get_timeout()
     results: list[dict[str, Any]] = []
-    last_sent_at: dict[str, float] = {}
     sent = 0
     failed = 0
 
     for idx, r in selected:
-        prev_sent = last_sent_at.get(r.user)
-        if prev_sent is not None:
-            remaining = RATE_LIMIT_DELAY_SECONDS - (time.monotonic() - prev_sent)
-            if remaining > 0:
-                time.sleep(remaining)
+        _wait_for_rate_limit(r.user)
 
         error_msg: str | None = None
         try:
@@ -311,7 +350,7 @@ def send_sms(
                 free_mobile_pass=r.password,
                 timeout=timeout,
             )
-            ok = client.send_message(sanitized)
+            ok = client.send_message(sanitized, sanitize=True)
         except Exception as exc:
             logger.error(
                 "Unexpected error sending SMS to recipient %d (%s): %s",
@@ -322,7 +361,7 @@ def send_sms(
             ok = False
             error_msg = f"Unexpected error: {type(exc).__name__}"
         finally:
-            last_sent_at[r.user] = time.monotonic()
+            _record_sent_time(r.user)
 
         if ok:
             sent += 1
