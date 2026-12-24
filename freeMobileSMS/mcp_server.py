@@ -3,27 +3,21 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
-import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
-from .client import FreeMobileTxtMe
+from .client import FreeMobileTxtMe, sanitize_for_free_mobile_sms
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_LANG = "fr"
-DEFAULT_MAX_SMS_LENGTH = 999
 DEFAULT_TIMEOUT = 10
 RATE_LIMIT_DELAY_SECONDS = 0.5
-
-# Strip 4-byte UTF-8 supplementary-plane chars (most emojis), common BMP emoji/symbol
-# ranges, zero-width joiners, combining keycaps, and variation selectors.
-# Preserves Latin/French accents, Thai (U+0E00-U+0E7F), digits, and standard punctuation.
-_UNSUPPORTED_CHARS_RE = re.compile(r"[\U00010000-\U0010FFFF\u2600-\u27BF\u200D\u20E3\uFE0E\uFE0F]")
-_MULTIPLE_NEWLINES_RE = re.compile(r"\n{2,}")
-_HORIZONTAL_SPACES_RE = re.compile(r"[ \t]{2,}")
 
 _TRUTHY_VALUES = {"1", "true", "yes", "on"}
 
@@ -37,6 +31,7 @@ class Recipient:
     user: str
     password: str = field(repr=False)
     lang: str = DEFAULT_LANG
+    name: str | None = None
 
 
 def is_sms_disabled() -> bool:
@@ -53,39 +48,17 @@ def mask_user_id(user_id: str) -> str:
     return ("*" * (len(user_id) - 4)) + user_id[-4:]
 
 
-def sanitize_for_free_mobile_sms(
-    message: str,
-    max_length: int = DEFAULT_MAX_SMS_LENGTH,
-) -> str:
-    """Sanitize text for Free Mobile SMS API stability.
-
-    - Normalizes line endings and collapses consecutive newlines to a single newline.
-    - Removes 4-byte unicode characters / emojis and variation selectors / ZWJs.
-    - Collapses repeated horizontal spaces left by stripped characters.
-    - Safely truncates messages exceeding ``max_length``.
-    """
-    if not message:
-        return ""
-
-    cleaned = message.replace("\r\n", "\n").replace("\r", "\n")
-    cleaned = _UNSUPPORTED_CHARS_RE.sub("", cleaned)
-
-    lines = [_HORIZONTAL_SPACES_RE.sub(" ", line).strip() for line in cleaned.split("\n")]
-    cleaned = "\n".join(line for line in lines if line)
-    cleaned = _MULTIPLE_NEWLINES_RE.sub("\n", cleaned).strip()
-
-    if max_length > 0 and len(cleaned) > max_length:
-        if max_length <= 3:
-            return cleaned[:max_length]
-        return cleaned[: max_length - 3].rstrip() + "..."
-
-    return cleaned
-
-
 def _normalize_lang(lang: str | None) -> str:
     if not lang:
         return DEFAULT_LANG
     return lang.strip().lower() or DEFAULT_LANG
+
+
+def _normalize_name(name: str | None) -> str | None:
+    if not name:
+        return None
+    stripped = name.strip()
+    return stripped or None
 
 
 def _get_timeout() -> int:
@@ -100,7 +73,11 @@ def _get_timeout() -> int:
 
 
 def _parse_recipients_json(raw: str) -> list[Recipient]:
-    data = json.loads(raw)
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid FREE_MOBILE_RECIPIENTS JSON: {exc.msg}") from exc
+
     if not isinstance(data, list):
         raise ValueError("FREE_MOBILE_RECIPIENTS JSON must be an array of objects")
 
@@ -113,7 +90,9 @@ def _parse_recipients_json(raw: str) -> list[Recipient]:
         if not user or not password:
             raise ValueError(f"Recipient entry at index {idx} requires non-empty 'user' and 'pass'")
         lang = _normalize_lang(entry.get("lang"))
-        recipients.append(Recipient(user=user, password=password, lang=lang))
+        raw_name = entry.get("name")
+        name = _normalize_name(str(raw_name)) if raw_name is not None else None
+        recipients.append(Recipient(user=user, password=password, lang=lang, name=name))
     return recipients
 
 
@@ -123,13 +102,15 @@ def _parse_recipients_csv(raw: str) -> list[Recipient]:
         entry = item.strip()
         if not entry:
             continue
-        parts = [part.strip() for part in entry.split(":", 2)]
+        parts = [part.strip() for part in entry.split(":", 3)]
         if len(parts) < 2 or not parts[0] or not parts[1]:
             raise ValueError(
-                f"Recipient entry at index {idx} must be formatted as USER:PASS or USER:PASS:LANG"
+                f"Recipient entry at index {idx} must be formatted as "
+                "USER:PASS, USER:PASS:LANG, or USER:PASS:LANG:NAME"
             )
-        lang = _normalize_lang(parts[2] if len(parts) == 3 else None)
-        recipients.append(Recipient(user=parts[0], password=parts[1], lang=lang))
+        lang = _normalize_lang(parts[2] if len(parts) >= 3 else None)
+        name = _normalize_name(parts[3] if len(parts) == 4 else None)
+        recipients.append(Recipient(user=parts[0], password=parts[1], lang=lang, name=name))
     return recipients
 
 
@@ -137,8 +118,10 @@ def load_recipients() -> list[Recipient]:
     """Load recipients from environment variables.
 
     Precedence:
-    1. ``FREE_MOBILE_RECIPIENTS`` as JSON array ``[{"user": ..., "pass": ..., "lang": ...}]``
-       or comma-separated ``USER:PASS:LANG`` (``:LANG`` defaults to ``fr``).
+    1. ``FREE_MOBILE_RECIPIENTS`` as JSON array
+       ``[{"user": ..., "pass": ..., "lang": ..., "name": ...}]``
+       or comma-separated ``USER:PASS:LANG:NAME`` (``:LANG`` defaults to ``fr``,
+       ``:NAME`` is optional).
     2. Single-user fallback: ``FREE_MOBILE_USER`` + ``FREE_MOBILE_PASS`` (or ``FREE_MOBILE_KEY``),
        with language from ``SMS_LANG`` (default ``fr``).
     """
@@ -172,10 +155,13 @@ def _select_recipients(
     if not target or target.lower() == "all":
         return indexed
 
-    # Prefer exact user ID match before numeric index so numeric Free Mobile user IDs resolve.
-    exact_user_matches = [(i, r) for i, r in indexed if r.user == target]
-    if exact_user_matches:
-        return exact_user_matches
+    target_lower = target.lower()
+
+    # Match by alias/name first (case-insensitive) — exact user ID matching is intentionally
+    # disallowed to avoid user ID probing and raw IDs in prompts.
+    name_matches = [(i, r) for i, r in indexed if r.name and r.name.lower() == target_lower]
+    if name_matches:
+        return name_matches
 
     if target.isdigit():
         idx = int(target)
@@ -183,8 +169,7 @@ def _select_recipients(
             return [(idx, recipients[idx])]
         return []
 
-    target_lang = target.lower()
-    return [(i, r) for i, r in indexed if r.lang.lower() == target_lang]
+    return [(i, r) for i, r in indexed if r.lang.lower() == target_lower]
 
 
 def _resolve_status(sent: int, failed: int) -> str:
@@ -197,11 +182,20 @@ def _resolve_status(sent: int, failed: int) -> str:
 
 @mcp.tool()
 def list_recipients() -> list[dict[str, Any]]:
-    """List configured SMS recipients with masked user IDs only (never exposes secrets)."""
-    recipients = load_recipients()
+    """List configured SMS recipients with masked user IDs only (never exposes secrets).
+
+    On malformed recipient configuration, returns a single-element list containing
+    ``{"status": "error", "error": ...}``.
+    """
+    try:
+        recipients = load_recipients()
+    except (json.JSONDecodeError, ValueError) as exc:
+        return [{"status": "error", "error": f"Invalid recipient configuration: {exc}"}]
+
     return [
         {
             "index": idx,
+            "name": recipient.name,
             "lang": recipient.lang,
             "user_id": mask_user_id(recipient.user),
         }
@@ -219,17 +213,44 @@ def send_sms(
 
     Args:
         message: Text message to sanitize and send.
-        recipient: Optional filter — ``"all"``, language code (e.g. ``"fr"``, ``"th"``),
-            0-based recipient index, or exact user ID.
+        recipient: Optional filter — ``"all"``, recipient alias/name (case-insensitive),
+            0-based recipient index, or language code (e.g. ``"fr"``, ``"th"``).
+            Raw user ID matching is intentionally not supported.
         dry_run: When True, sanitize and resolve recipients without making HTTP calls.
     """
+    disabled = is_sms_disabled()
     sanitized = sanitize_for_free_mobile_sms(message)
-    recipients = load_recipients()
+    if not sanitized:
+        return {
+            "status": "error",
+            "error": "Message is empty after sanitization",
+            "dry_run": dry_run,
+            "disabled": disabled,
+            "message": "",
+            "sent": 0,
+            "failed": 0,
+            "results": [],
+        }
+
+    try:
+        recipients = load_recipients()
+    except (json.JSONDecodeError, ValueError) as exc:
+        return {
+            "status": "error",
+            "error": f"Invalid recipient configuration: {exc}",
+            "dry_run": dry_run,
+            "disabled": disabled,
+            "message": sanitized,
+            "sent": 0,
+            "failed": 0,
+            "results": [],
+        }
+
     if not recipients:
         return {
             "status": "no_recipients",
             "dry_run": dry_run,
-            "disabled": is_sms_disabled(),
+            "disabled": disabled,
             "message": sanitized,
             "sent": 0,
             "failed": 0,
@@ -241,14 +262,13 @@ def send_sms(
         return {
             "status": "recipient_not_found",
             "dry_run": dry_run,
-            "disabled": is_sms_disabled(),
+            "disabled": disabled,
             "message": sanitized,
             "sent": 0,
             "failed": 0,
             "results": [],
         }
 
-    disabled = is_sms_disabled()
     if disabled or dry_run:
         skip_status = "disabled" if disabled else "dry_run"
         return {
@@ -261,6 +281,7 @@ def send_sms(
             "results": [
                 {
                     "index": idx,
+                    "name": r.name,
                     "lang": r.lang,
                     "user_id": mask_user_id(r.user),
                     "status": skip_status,
@@ -272,149 +293,59 @@ def send_sms(
 
     timeout = _get_timeout()
     results: list[dict[str, Any]] = []
+    last_sent_at: dict[str, float] = {}
     sent = 0
     failed = 0
 
-    for pos, (idx, r) in enumerate(selected):
-        if pos > 0:
-            time.sleep(RATE_LIMIT_DELAY_SECONDS)
-        client = FreeMobileTxtMe(
-            free_mobile_user=r.user,
-            free_mobile_pass=r.password,
-            timeout=timeout,
-        )
-        ok = client.send_message(sanitized)
+    for idx, r in selected:
+        prev_sent = last_sent_at.get(r.user)
+        if prev_sent is not None:
+            remaining = RATE_LIMIT_DELAY_SECONDS - (time.monotonic() - prev_sent)
+            if remaining > 0:
+                time.sleep(remaining)
+
+        error_msg: str | None = None
+        try:
+            client = FreeMobileTxtMe(
+                free_mobile_user=r.user,
+                free_mobile_pass=r.password,
+                timeout=timeout,
+            )
+            ok = client.send_message(sanitized)
+        except Exception as exc:
+            logger.error(
+                "Unexpected error sending SMS to recipient %d (%s): %s",
+                idx,
+                mask_user_id(r.user),
+                type(exc).__name__,
+            )
+            ok = False
+            error_msg = f"Unexpected error: {type(exc).__name__}"
+        finally:
+            last_sent_at[r.user] = time.monotonic()
+
         if ok:
             sent += 1
         else:
             failed += 1
-        results.append(
-            {
-                "index": idx,
-                "lang": r.lang,
-                "user_id": mask_user_id(r.user),
-                "status": "sent" if ok else "failed",
-                "ok": ok,
-            }
-        )
+
+        entry: dict[str, Any] = {
+            "index": idx,
+            "name": r.name,
+            "lang": r.lang,
+            "user_id": mask_user_id(r.user),
+            "status": "sent" if ok else "failed",
+            "ok": ok,
+        }
+        if error_msg is not None:
+            entry["error"] = error_msg
+        results.append(entry)
 
     return {
         "status": _resolve_status(sent, failed),
         "dry_run": False,
         "disabled": False,
         "message": sanitized,
-        "sent": sent,
-        "failed": failed,
-        "results": results,
-    }
-
-
-@mcp.tool()
-def send_multilang_sms(
-    messages_by_lang: dict[str, str],
-    dry_run: bool = False,
-) -> dict[str, Any]:
-    """Send localized SMS messages matching each recipient's configured language.
-
-    Falls back to ``"fr"`` if a recipient's language is absent, or to the first
-    available language in ``messages_by_lang``.
-    """
-    normalized_messages = {
-        _normalize_lang(lang): sanitize_for_free_mobile_sms(msg)
-        for lang, msg in messages_by_lang.items()
-    }
-    if not normalized_messages:
-        return {
-            "status": "error",
-            "error": "messages_by_lang must not be empty",
-            "dry_run": dry_run,
-            "disabled": is_sms_disabled(),
-            "sent": 0,
-            "failed": 0,
-            "results": [],
-        }
-
-    recipients = load_recipients()
-    if not recipients:
-        return {
-            "status": "no_recipients",
-            "dry_run": dry_run,
-            "disabled": is_sms_disabled(),
-            "sent": 0,
-            "failed": 0,
-            "results": [],
-        }
-
-    first_lang = next(iter(normalized_messages))
-    disabled = is_sms_disabled()
-
-    def _pick_message(recipient_lang: str) -> tuple[str, str]:
-        if recipient_lang in normalized_messages:
-            return recipient_lang, normalized_messages[recipient_lang]
-        if DEFAULT_LANG in normalized_messages:
-            return DEFAULT_LANG, normalized_messages[DEFAULT_LANG]
-        return first_lang, normalized_messages[first_lang]
-
-    if disabled or dry_run:
-        skip_status = "disabled" if disabled else "dry_run"
-        results = []
-        for idx, r in enumerate(recipients):
-            msg_lang, msg_text = _pick_message(r.lang)
-            results.append(
-                {
-                    "index": idx,
-                    "lang": r.lang,
-                    "message_lang": msg_lang,
-                    "user_id": mask_user_id(r.user),
-                    "message": msg_text,
-                    "status": skip_status,
-                    "ok": True,
-                }
-            )
-        return {
-            "status": skip_status,
-            "dry_run": dry_run,
-            "disabled": disabled,
-            "sent": 0,
-            "failed": 0,
-            "results": results,
-        }
-
-    timeout = _get_timeout()
-    results = []
-    sent = 0
-    failed = 0
-
-    for idx, r in enumerate(recipients):
-        if idx > 0:
-            time.sleep(RATE_LIMIT_DELAY_SECONDS)
-        msg_lang, msg_text = _pick_message(r.lang)
-        client = FreeMobileTxtMe(
-            free_mobile_user=r.user,
-            free_mobile_pass=r.password,
-            timeout=timeout,
-        )
-        ok = client.send_message(msg_text)
-        if ok:
-            sent += 1
-        else:
-            failed += 1
-        results.append(
-            {
-                "index": idx,
-                "lang": r.lang,
-                "message_lang": msg_lang,
-                "user_id": mask_user_id(r.user),
-                "message": msg_text,
-                "status": "sent" if ok else "failed",
-                "ok": ok,
-            }
-        )
-
-    return {
-        "status": _resolve_status(sent, failed),
-        "dry_run": False,
-        "disabled": False,
         "sent": sent,
         "failed": failed,
         "results": results,

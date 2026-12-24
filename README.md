@@ -96,15 +96,14 @@ Add it to your `mcp_config.json`:
 
 Supported environment variables:
 
-- `FREE_MOBILE_RECIPIENTS`: JSON array `[{"user": "...", "pass": "...", "lang": "fr"}]` or comma-separated `USER:PASS:LANG` (`:LANG` defaults to `fr`).
+- `FREE_MOBILE_RECIPIENTS`: JSON array `[{"user": "...", "pass": "...", "lang": "fr", "name": "Alice"}]` or comma-separated `USER:PASS:LANG:NAME` (`:LANG` defaults to `fr`, `:NAME` is optional).
 - `FREE_MOBILE_USER` / `FREE_MOBILE_PASS` (or `FREE_MOBILE_KEY`) + optional `SMS_LANG` (default `fr`): single-user fallback.
 - `SMS_DISABLED`: set to `true` to disable real HTTP sends globally (returns skipped status).
 
 Exposed tools:
 
-- `send_sms(message, recipient=None, dry_run=False)` — sends sanitized SMS (strips emojis/4-byte unicode, normalizes double newlines) to all recipients or filters by language code, index, or user ID.
-- `send_multilang_sms(messages_by_lang, dry_run=False)` — sends localized text to each recipient matching their language (falls back to `fr` or the first available language).
-- `list_recipients()` — returns recipient `index`, `lang`, and masked `user_id` only (never exposes passwords/keys).
+- `send_sms(message, recipient=None, dry_run=False)` — sends sanitized SMS (strips emojis/4-byte unicode, drops empty lines, caps length and percent-encoded URL length) to all recipients or filters by alias `name`, 0-based `index`, or `lang` code. Rejects messages that are empty after sanitization and does not allow raw user ID matching.
+- `list_recipients()` — returns recipient `index`, `name`, `lang`, and masked `user_id` only (never exposes passwords/keys). Returns a structured error entry if configuration is malformed.
 
 ---
 
