@@ -71,6 +71,53 @@ else:
     print("Failed to send SMS.")
 ```
 
+### 🤖 MCP Server
+
+Install the optional MCP extra (`mcp>=1.2.0,<2`, Python 3.10+) and run the built-in [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server over stdio:
+
+```shell
+uv pip install "freeMobileSMS[mcp]"
+FREE_MOBILE_USER=YOUR_ID FREE_MOBILE_PASS=YOUR_PASS free-mobile-sms-mcp
+```
+
+Or run directly with `uvx`:
+
+```shell
+FREE_MOBILE_USER=YOUR_ID FREE_MOBILE_PASS=YOUR_PASS uvx --from "freeMobileSMS[mcp] @ git+https://github.com/nakmuaycoder/freeMobileSMS.git" free-mobile-sms-mcp
+```
+
+Add it to your `mcp_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "free-mobile-sms": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "freeMobileSMS[mcp] @ git+https://github.com/nakmuaycoder/freeMobileSMS.git",
+        "free-mobile-sms-mcp"
+      ],
+      "env": {
+        "FREE_MOBILE_RECIPIENTS": "YOUR_ID:YOUR_PASS:fr:Alice,OTHER_ID:OTHER_PASS:th:Bob"
+      }
+    }
+  }
+}
+```
+
+Supported environment variables:
+
+- `FREE_MOBILE_RECIPIENTS`: JSON array `[{"user": "...", "pass": "...", "lang": "fr", "name": "Alice"}]` or comma-separated `USER:PASS:LANG:NAME` (`:LANG` defaults to `fr`, `:NAME` is optional).
+- `FREE_MOBILE_USER` / `FREE_MOBILE_PASS` (or `FREE_MOBILE_KEY`) + optional `SMS_LANG` (default `fr`): single-user fallback.
+- `SMS_TIMEOUT`: optional HTTP request timeout in seconds (defaults to `10`).
+- `SMS_DISABLED`: set to `true` to disable real HTTP sends globally (returns skipped status).
+
+Exposed tools:
+
+- `send_sms(message, recipient=None, dry_run=False)` — sends sanitized SMS (strips emojis/4-byte unicode, drops empty lines, caps length and percent-encoded URL length) to all recipients or filters by alias `name`, 0-based `index`, or `lang` code. Rejects messages that are empty after sanitization and does not allow raw user ID matching. Rate-limits consecutive sends per account (`0.5s`).
+- `list_recipients()` — returns `{"status": "ok", "recipients": [{"index", "name", "lang", "user_id"}, ...]}` with masked `user_id` only (never exposes passwords/keys), or `{"status": "error", "error": ..., "recipients": []}` if configuration is malformed.
+
 ---
 
 ## 🧪 Development
